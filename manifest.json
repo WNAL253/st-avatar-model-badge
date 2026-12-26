@@ -1,0 +1,12 @@
+{
+  "display_name": "头像下方模型与预设标签",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "WNAL253",
+  "version": "1.0.0",
+  "homePage": "https://github.com/WNAL253/st-avatar-model-badge",
+  "auto_update": false
+}
