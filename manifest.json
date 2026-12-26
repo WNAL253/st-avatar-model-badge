@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "WNAL253",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "homePage": "https://github.com/WNAL253/st-avatar-model-badge",
-  "auto_update": false
+  "auto_update": true
 }

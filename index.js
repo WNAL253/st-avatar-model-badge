@@ -2,10 +2,12 @@ import {
     chat,
     eventSource,
     event_types,
+    main_api,
     saveChatDebounced,
     saveSettingsDebounced,
 } from '../../../../script.js';
 import { extension_settings } from '../../../extensions.js';
+import { oai_settings } from '../../../openai.js';
 import { getPresetManager } from '../../../preset-manager.js';
 
 const EXTENSION_KEY = 'st_avatar_model_badge';
@@ -18,8 +20,10 @@ const DEFAULT_SETTINGS = Object.freeze({
     showModel: true,
     showPreset: true,
     shortModelName: true,
+    fallbackCurrentPreset: true,
 });
 
+let isGenerating = false;
 let pendingPreset = '';
 let pendingModel = '';
 let observer = null;
@@ -38,17 +42,49 @@ function getSettings() {
     return settings;
 }
 
+function normalizePresetName(raw) {
+    const clean = String(raw || '').trim().replace(/\.json$/i, '').trim();
+    if (!clean || clean.toLowerCase() === 'gui') return '';
+    return clean;
+}
+
 function getActivePresetName() {
+    // 1. Preset manager for active API (then default).
     try {
-        const manager = getPresetManager();
-        const selected = manager?.getSelectedPresetName?.();
-        if (typeof selected === 'string' && selected.trim()) {
-            return selected.trim();
-        }
+        const manager = (main_api ? getPresetManager(main_api) : null) || getPresetManager();
+        const selected = normalizePresetName(manager?.getSelectedPresetName?.());
+        if (selected) return selected;
     } catch {
-        // Fallback to DOM lookup below.
+        // Continue to next fallback.
     }
 
+    // 2. OpenAI / Chat Completion settings object.
+    try {
+        if (!main_api || main_api === 'openai') {
+            const oaiName = normalizePresetName(oai_settings?.preset_settings_openai);
+            if (oaiName) return oaiName;
+        }
+    } catch {
+        // Continue to DOM fallback.
+    }
+
+    // 3. Matching select[data-preset-manager-for] element.
+    try {
+        if (main_api) {
+            const selects = document.querySelectorAll('select[data-preset-manager-for]');
+            for (const sel of selects) {
+                const apis = String(sel.getAttribute('data-preset-manager-for') || '').split(',');
+                if (!apis.includes(main_api)) continue;
+                const opt = sel.querySelector('option:checked');
+                const name = normalizePresetName(opt?.textContent || opt?.value);
+                if (name) return name;
+            }
+        }
+    } catch {
+        // Continue to explicit selector fallback.
+    }
+
+    // 4. Explicit preset dropdown selectors.
     const selectIds = [
         '#settings_preset_openai',
         '#settings_preset_textgenerationwebui',
@@ -56,9 +92,9 @@ function getActivePresetName() {
         '#settings_preset_kobold',
     ];
     for (const selector of selectIds) {
-        const el = document.querySelector(`${selector} option:checked`);
-        const text = el?.textContent?.trim();
-        if (text) return text;
+        const opt = document.querySelector(`${selector} option:checked`);
+        const name = normalizePresetName(opt?.textContent || opt?.value);
+        if (name) return name;
     }
     return '';
 }
@@ -90,7 +126,6 @@ function getActiveModelFallback() {
     for (const selector of selectors) {
         const el = document.querySelector(selector);
         if (!el) continue;
-        // Skip hidden sections when possible.
         if (el.offsetParent === null && selector !== '#custom_model_id') continue;
         const val = typeof el.value === 'string' ? el.value.trim() : '';
         if (val) return val;
@@ -123,19 +158,26 @@ function getSwipeExtra(message) {
     return info.extra;
 }
 
-function readMessageMeta(message) {
+function readMessageMeta(message, settings) {
     if (!message || typeof message !== 'object') {
-        return { model: '', preset: '' };
+        return { model: '', preset: '', presetIsFallback: false };
     }
     const swipeExtra = Array.isArray(message.swipe_info) && typeof message.swipe_id === 'number'
         ? message.swipe_info[message.swipe_id]?.extra
         : null;
 
     const rawModel = swipeExtra?.model || message.extra?.model || '';
-    const rawPreset = swipeExtra?.st_amb_preset || message.extra?.st_amb_preset || '';
+    const storedPreset = normalizePresetName(swipeExtra?.st_amb_preset || message.extra?.st_amb_preset || '');
+    let preset = storedPreset;
+    let presetIsFallback = false;
+    if (!preset && settings?.fallbackCurrentPreset) {
+        preset = getActivePresetName();
+        presetIsFallback = Boolean(preset);
+    }
     return {
         model: String(rawModel || '').trim(),
-        preset: String(rawPreset || '').trim(),
+        preset,
+        presetIsFallback,
     };
 }
 
@@ -163,7 +205,7 @@ function renderMessageBadge(messageId) {
         return;
     }
 
-    const meta = readMessageMeta(message);
+    const meta = readMessageMeta(message, settings);
     const modelText = settings.showModel ? formatModelName(meta.model, settings.shortModelName) : '';
     const presetText = settings.showPreset ? meta.preset : '';
 
@@ -189,7 +231,9 @@ function renderMessageBadge(messageId) {
 
     const titleParts = [];
     if (meta.model) titleParts.push(`模型: ${meta.model}`);
-    if (meta.preset) titleParts.push(`预设: ${meta.preset}`);
+    if (meta.preset) {
+        titleParts.push(meta.presetIsFallback ? `预设(当前): ${meta.preset}` : `预设: ${meta.preset}`);
+    }
     badge.title = titleParts.join('\n');
 
     badge.textContent = '';
@@ -225,6 +269,15 @@ function scheduleRenderAll() {
     });
 }
 
+function findLastAiMessageId() {
+    if (!Array.isArray(chat)) return -1;
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (m && !m.is_user && !m.is_system) return i;
+    }
+    return -1;
+}
+
 function recordIncomingMetadata(messageId, type) {
     if (type === 'first_message') return;
     const idx = Number(messageId);
@@ -236,7 +289,7 @@ function recordIncomingMetadata(messageId, type) {
     }
 
     let changed = false;
-    const preset = pendingPreset || getActivePresetName();
+    const preset = normalizePresetName(pendingPreset || getActivePresetName());
     const fallbackModel = pendingModel || getActiveModelFallback();
     const swipeExtra = getSwipeExtra(message);
 
@@ -288,7 +341,8 @@ function mountSettingsPanel() {
                 <label><input type="checkbox" id="st_amb_show_model"><span>显示模型名称</span></label>
                 <label><input type="checkbox" id="st_amb_show_preset"><span>显示预设名称</span></label>
                 <label><input type="checkbox" id="st_amb_short_model"><span>简化模型名称（去掉厂商/路径前缀）</span></label>
-                <div class="st-amb-hint">每次 AI 新回复都会自动记录当时的模型与预设名并随聊天保存。历史消息若已有模型记录也会自动显示。</div>
+                <label><input type="checkbox" id="st_amb_fallback_preset"><span>历史消息未记录预设时显示当前预设</span></label>
+                <div class="st-amb-hint">每次 AI 新回复都会自动记录当时的模型与预设名并随聊天保存。历史消息若尚未记录预设，可按上方开关用当前预设补显。</div>
             </div>
         </div>
     `;
@@ -299,6 +353,7 @@ function mountSettingsPanel() {
         ['st_amb_show_model', 'showModel'],
         ['st_amb_show_preset', 'showPreset'],
         ['st_amb_short_model', 'shortModelName'],
+        ['st_amb_fallback_preset', 'fallbackCurrentPreset'],
     ];
     for (const [id, key] of bindings) {
         const checkbox = wrapper.querySelector(`#${id}`);
@@ -331,6 +386,7 @@ function attachChatObserver() {
 function bindEvents() {
     if (event_types.GENERATION_STARTED) {
         eventSource.on(event_types.GENERATION_STARTED, () => {
+            isGenerating = true;
             pendingPreset = getActivePresetName();
             pendingModel = getActiveModelFallback();
         });
@@ -343,8 +399,31 @@ function bindEvents() {
         });
     }
 
+    if (event_types.CHARACTER_MESSAGE_RENDERED) {
+        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageId) => {
+            if (isGenerating) {
+                recordIncomingMetadata(messageId, 'normal');
+            }
+            renderMessageBadge(messageId);
+        });
+    }
+
+    if (event_types.GENERATION_ENDED) {
+        eventSource.on(event_types.GENERATION_ENDED, () => {
+            const lastId = findLastAiMessageId();
+            if (lastId >= 0) {
+                const msg = chat[lastId];
+                const swipeExtra = getSwipeExtra(msg);
+                if (!msg?.extra?.st_amb_preset && !swipeExtra?.st_amb_preset) {
+                    recordIncomingMetadata(lastId, 'normal');
+                }
+                renderMessageBadge(lastId);
+            }
+            isGenerating = false;
+        });
+    }
+
     for (const evt of [
-        event_types.CHARACTER_MESSAGE_RENDERED,
         event_types.MESSAGE_SWIPED,
         event_types.MESSAGE_UPDATED,
     ]) {
@@ -363,6 +442,16 @@ function bindEvents() {
             }, 50);
         });
     }
+
+    document.addEventListener('change', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLSelectElement)) return;
+        if (target.hasAttribute('data-preset-manager-for') || /^settings_preset_/.test(target.id)) {
+            if (getSettings().fallbackCurrentPreset) {
+                scheduleRenderAll();
+            }
+        }
+    });
 }
 
 jQuery(() => {
